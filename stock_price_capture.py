@@ -58,6 +58,20 @@ STOCK_NAME_ALIASES = {
 }
 
 
+SPAC_RE = re.compile(r"기업인수목적|스팩")
+
+
+def spac_key(name: str) -> str | None:
+    """스팩 이름을 표기와 무관한 '증권사+호수' 키로 변환. 스팩이 아니면 None.
+    예: '삼성기업인수목적12호㈜'(투자명부) / '삼성스팩12호'(상장명) → '삼성12'
+    """
+    name = clean_stock_name(name)
+    if not SPAC_RE.search(name):
+        return None
+    m = re.fullmatch(r"(\D+?)제?(\d+)호", SPAC_RE.sub("", name))
+    return f"{m.group(1)}{m.group(2)}" if m else None
+
+
 @st.cache_data(ttl=3600 * 12, show_spinner="전종목 코드 로딩 중 (최초 1회)...")
 def get_code_map() -> dict:
     """FinanceDataReader로 코스피+코스닥 전종목 코드맵 반환."""
@@ -84,6 +98,11 @@ def get_stock_code(name: str, code_map: dict) -> str | None:
     alias = STOCK_NAME_ALIASES.get(clean_stock_name(name))
     if alias:
         return code_map.get(alias) or code_map.get(clean_stock_name(alias))
+    key = spac_key(name)
+    if key:
+        for listed_name, listed_code in code_map.items():
+            if spac_key(listed_name) == key:
+                return listed_code
     return None
 
 
@@ -100,6 +119,9 @@ FUND_ACCOUNT_MAP = {
     "2024_청년창업": "청년창업",
     "2024_기술혁신전문": "기술혁신",
 }
+
+
+HOUSE_ACCOUNT = "본계정"
 
 
 def load_fund_names() -> dict:
@@ -139,6 +161,7 @@ def extract_fund_stock_list(ledger_path: str, code_map: dict) -> tuple[pd.DataFr
     """투자명부에서 잔고가 있는 모든 계정(펀드)의 상장종목(AS열 상장여부='Y')을 추출한다.
     관리 펀드(FUND_ACCOUNT_MAP)로 매핑되는 계정은 등록된 펀드명으로 표시하고,
     그 외 계정(다른 조합/본계정 등)도 계정명 그대로 포함한다.
+    본계정은 상장여부가 비어 있는 행이 많아, 빈칸이면 실제 상장 목록(code_map)과 대조해 판별한다.
     """
     wb = openpyxl.load_workbook(ledger_path, data_only=True)
     ws = wb["투자명부"]
@@ -156,17 +179,26 @@ def extract_fund_stock_list(ledger_path: str, code_map: dict) -> tuple[pd.DataFr
     account_to_fund_id = {account: fund_id for fund_id, account in FUND_ACCOUNT_MAP.items() if account}
 
     by_account: dict[str, set] = {}
+    unlisted_spacs = set()
     for r in range(5, ws.max_row + 1):
         account = ws.cell(row=r, column=col_account).value
         if not account:
             continue
-        if (ws.cell(row=r, column=col_type).value == "잔고"
-                and str(ws.cell(row=r, column=col_listed).value).strip().upper() == "Y"):
-            name = ws.cell(row=r, column=col_company).value
-            if name:
-                by_account.setdefault(account, set()).add(str(name).strip())
+        name = str(ws.cell(row=r, column=col_company).value or "").strip()
+        if ws.cell(row=r, column=col_type).value != "잔고" or not name:
+            continue
+        listed = str(ws.cell(row=r, column=col_listed).value or "").strip().upper()
+        is_listed = listed == "Y"
+        if account == HOUSE_ACCOUNT and not listed:
+            is_listed = get_stock_code(name, code_map) is not None
+            if not is_listed and SPAC_RE.search(name):
+                unlisted_spacs.add(name)
+        if is_listed:
+            by_account.setdefault(account, set()).add(name)
 
     notices = []
+    if unlisted_spacs:
+        notices.append(f"{HOUSE_ACCOUNT}: 현재 상장 목록에 없어 제외한 스팩 — {', '.join(sorted(unlisted_spacs))} (수동 확인 필요)")
     rows = []
     for account, companies in sorted(by_account.items()):
         fund_id = account_to_fund_id.get(account)
