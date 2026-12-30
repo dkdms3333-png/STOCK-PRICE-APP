@@ -271,51 +271,60 @@ def find_prev_trading_day(code: str, target_date: date) -> tuple[date | None, in
 # ── 스크린샷 (네이버 시세 페이지) ────────────────────────────
 # finance.naver.com/item/* 은 전부 stock.naver.com으로 이전되어 폐지됨.
 # 데스크톱 stock.naver.com 페이지(종목정보+차트+호가+시세)를 그대로 캡처.
-# "시세" 패널에서 "일별" 탭을 누르면 날짜별 종가 표가 나오는데, 이 표는 페이지 전체가
-# 아니라 표 자신의 내부 스크롤(무한스크롤)로만 더 로드된다 — 그래서 창 전체를 스크롤하면
-# 위쪽 차트/호가가 화면 밖으로 밀려나므로, 표 내부만 스크롤해서 기준일 행을 불러온다.
-DATE_ROW_RE = r"^\d{4}\.\s?\d{2}\.\s?\d{2}\.$"
+# "시세" 패널의 "일별" 표는 20일씩 나뉘어 있어, 표 아래 페이지 번호를 눌러 기준일이 있는
+# 페이지로 이동한다. (2026-12 이전에는 표 내부 무한스크롤 방식이었음)
+# 날짜 표기는 네이버가 "2026. 11. 30." → "26. 11. 30."으로 바꾼 적이 있어 둘 다 인식한다.
+DATE_ROW_RE = r"^(?:\d{2})?\d{2}\.\s?\d{2}\.\s?\d{2}\.$"
 CAPTURE_VIEWPORT = {"width": 1920, "height": 1200}
 
 
-def _count_daily_rows(page) -> int:
-    return page.evaluate(f"""
-        () => Array.from(document.querySelectorAll('*'))
-            .filter(e => e.children.length === 0 && /{DATE_ROW_RE}/.test(e.textContent.trim())).length
+def _date_row_pattern(d: date) -> str:
+    """기준일 행의 날짜 텍스트 정규식 (연도 4자리/2자리 표기 모두 허용)."""
+    return rf"^\s*(?:{d.year // 100})?{d.year % 100:02d}\.\s?{d.month:02d}\.\s?{d.day:02d}\.\s*$"
+
+
+def _daily_dates(page) -> list[str]:
+    """일별시세 표에 현재 보이는 날짜들을 'YYMMDD'로 반환 (최신순)."""
+    texts = page.evaluate(f"""
+        () => Array.from(document.querySelectorAll('td *'))
+            .filter(e => e.children.length === 0 && /{DATE_ROW_RE}/.test(e.textContent.trim()))
+            .map(e => e.textContent)
     """)
+    return [re.sub(r"\D", "", x)[-6:] for x in texts]
 
 
-def _scroll_daily_panel(page) -> bool:
-    """일별시세 표의 내부 스크롤 컨테이너를 찾아 바닥까지 스크롤(더 로드 유도)."""
-    return page.evaluate(f"""
-        () => {{
-            const spans = Array.from(document.querySelectorAll('*'))
-                .filter(e => e.children.length === 0 && /{DATE_ROW_RE}/.test(e.textContent.trim()));
-            if (!spans.length) return false;
-            let node = spans[0];
-            while (node && node !== document.body) {{
-                const style = getComputedStyle(node);
-                if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && node.scrollHeight > node.clientHeight) {{
-                    node.scrollTop = node.scrollHeight;
-                    return true;
-                }}
-                node = node.parentElement;
-            }}
-            return false;
-        }}
-    """)
+def _click_next_daily_page(page) -> bool:
+    """일별시세 표의 다음 페이지 번호(없으면 '다음' 화살표)를 클릭하고 표가 바뀔 때까지 대기."""
+    before = _daily_dates(page)
+    current = page.locator("button[aria-current=page]")
+    if current.count() == 0:
+        return False
+    next_no = str(int(current.first.inner_text()) + 1)
+    button = current.first.locator("xpath=..").get_by_role("button", name=next_no, exact=True)
+    if button.count() == 0:
+        button = page.locator("button.next-button:not([disabled])")
+        if button.count() == 0:
+            return False
+    button.first.click()
+    for _ in range(25):
+        page.wait_for_timeout(200)
+        after = _daily_dates(page)
+        if after and after != before:
+            return True
+    return False
 
 
-def _extract_row_price(page, target_str: str) -> int | None:
+def _extract_row_price(page, target_pattern: str) -> int | None:
     """캡처 화면에 실제로 보이는 기준일 행의 종가를 그대로 읽어온다.
     (종가 API 조회 시점과 캡처 시점 사이에 오늘자 시세가 갱신/정정되면 값이 어긋날 수 있어,
     엑셀에도 화면에 찍힌 값과 동일한 값을 쓰기 위함)
     """
     try:
         return page.evaluate(
-            """(target) => {
+            """(pattern) => {
+                const re = new RegExp(pattern);
                 const spans = Array.from(document.querySelectorAll('*'))
-                    .filter(e => e.children.length === 0 && e.textContent.trim() === target);
+                    .filter(e => e.children.length === 0 && re.test(e.textContent));
                 if (!spans.length) return null;
                 let node = spans[0];
                 while (node && node.tagName !== 'TR') node = node.parentElement;
@@ -326,19 +335,20 @@ def _extract_row_price(page, target_str: str) -> int | None:
                 const n = parseInt(text, 10);
                 return isNaN(n) ? null : n;
             }""",
-            target_str,
+            target_pattern,
         )
     except Exception:
         return None
 
 
 def capture_naver_chart(code: str, actual_date: date) -> tuple[dict, str, int | None]:
-    """stock.naver.com 데스크톱 종목 페이지를 그대로 열고, '일별' 탭 클릭 + 표 내부 스크롤로
-    기준일 행이 로드될 때까지 내려간 뒤 캡처. 페이지 구조/내용 수정 없음.
+    """stock.naver.com 데스크톱 종목 페이지를 그대로 열고, '일별' 탭 클릭 + 표 페이지 번호 클릭으로
+    기준일 행이 있는 페이지까지 이동한 뒤 캡처. 페이지 구조/내용 수정 없음.
     반환값에 캡처 화면에서 직접 읽은 종가(scraped_price)도 포함한다.
     """
     from playwright.sync_api import sync_playwright
-    target_str = f"{actual_date.year}. {actual_date.month:02d}. {actual_date.day:02d}."
+    target_pattern = _date_row_pattern(actual_date)
+    target_re = re.compile(target_pattern)
     url = f"https://stock.naver.com/domestic/stock/{code}/total"
     try:
         with sync_playwright() as p:
@@ -353,24 +363,22 @@ def capture_naver_chart(code: str, actual_date: date) -> tuple[dict, str, int | 
                 page.wait_for_timeout(800)
 
             found = False
-            prev_count = -1
-            for _ in range(30):
-                loc = page.get_by_text(target_str, exact=True)
-                if loc.count() > 0:
+            target_key = f"{actual_date:%y%m%d}"
+            for _ in range(60):  # 20일 × 60페이지 ≒ 약 5년
+                dates = _daily_dates(page)
+                if target_key in dates:
                     found = True
                     break
-                cur_count = _count_daily_rows(page)
-                if cur_count == prev_count:
-                    break  # 더 로드되지 않음 (상장 전 등으로 데이터 없음)
-                prev_count = cur_count
-                _scroll_daily_panel(page)
-                page.wait_for_timeout(500)
+                if dates and dates[-1] < target_key:
+                    break  # 기준일을 지나침 (해당일 시세 없음)
+                if not _click_next_daily_page(page):
+                    break  # 더 넘길 페이지 없음 (상장 전 등)
 
             scraped_price = None
             if found:
-                page.get_by_text(target_str, exact=True).first.scroll_into_view_if_needed()
+                page.locator("td").get_by_text(target_re).first.evaluate("e => e.scrollIntoView({block: 'center'})")
                 page.wait_for_timeout(300)
-                scraped_price = _extract_row_price(page, target_str)
+                scraped_price = _extract_row_price(page, target_pattern)
                 err = ""
             else:
                 err = "기준일 행을 찾지 못해 현재 화면만 캡처됨"
