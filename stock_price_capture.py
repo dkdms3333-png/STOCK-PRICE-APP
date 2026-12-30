@@ -215,18 +215,20 @@ def extract_fund_stock_list(ledger_path: str, code_map: dict) -> tuple[pd.DataFr
 
 # ── 종가 조회 ────────────────────────────────────────────────
 # 네이버가 finance.naver.com/item/* 페이지를 stock.naver.com으로 전면 이전하면서
-# 기존 sise_day 스크래핑이 폐지됨(HTTP 410). 모바일 API로 대체.
+# 기존 sise_day 스크래핑이 폐지됨(HTTP 410). PC 화면의 "일별" 표가 쓰는 API로 대체.
+# closingPrice는 애프터마켓(NXT)이 반영된 값이므로, 반드시 정규장 종가인
+# regularMarketClosingPrice를 쓴다 (투자명부 단가·캡처 화면과 같은 기준).
 PRICE_PAGE_SIZE = 60
 
 
 def _fetch_price_page(code: str, page: int) -> list[dict] | None:
-    url = f"https://m.stock.naver.com/api/stock/{code}/price?page={page}&pageSize={PRICE_PAGE_SIZE}"
+    url = (f"https://stock.naver.com/api/stockSecurity/items/v2/domestic/{code}"
+           f"/daily-prices/paged?size={PRICE_PAGE_SIZE}&index={page - 1}")
     try:
         res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
         if res.status_code != 200:
             return None
-        rows = res.json()
-        return rows or None
+        return res.json().get("items") or None
     except Exception:
         return None
 
@@ -241,12 +243,12 @@ def fetch_closing_price(code: str, target_date: date) -> int | None:
         rows = _fetch_price_page(code, page)
         if not rows:
             return None
-        newest, oldest = rows[0]["localTradedAt"], rows[-1]["localTradedAt"]
+        newest, oldest = rows[0]["tradingDateKst"], rows[-1]["tradingDateKst"]
         for row in rows:
-            if row["localTradedAt"] == date_str:
+            if row["tradingDateKst"] == date_str:
                 try:
-                    return int(str(row["closePrice"]).replace(",", ""))
-                except (ValueError, TypeError):
+                    return int(float(row["regularMarketClosingPrice"]))
+                except (KeyError, ValueError, TypeError):
                     return None
         if date_str > newest:
             if page == 1:
